@@ -96,7 +96,37 @@ rwt.qx.Class.define( "rwt.widgets.base.GridHeader", {
           this._renderLabel( label, column );
         }
       }
+      this._renderFixedColumnLast( columns );
       this._renderDummyColumn();
+    },
+
+    /*
+     * L'intestazione dell'ultima colonna ferma che si vede prende lo stato fixedColumnLast (classe
+     * is-fixed-column-last): e' il pezzo di intestazione del confine fra la parte ferma e quella
+     * che scorre, e la linea di confine delle righe (sulla parte ferma, is-fixed-columns-part)
+     * continua su di lei. Si ricalcola a ogni giro perche' quale sia dipende da ordine, larghezze
+     * e colonne nascoste.
+     */
+    _renderFixedColumnLast : function( columns ) {
+      var last = null;
+      var key;
+      for( key in columns ) {
+        var candidate = columns[ key ];
+        if(    candidate.isFixed()
+            && candidate.getVisibility()
+            && candidate.getWidth() > 0
+            && ( last === null || candidate.getLeft() > last.getLeft() ) )
+        {
+          last = candidate;
+        }
+      }
+      for( key in columns ) {
+        var column = columns[ key ];
+        var label = this._getLabelByColumn( column );
+        if( label ) {
+          label.toggleState( "fixedColumnLast", column === last );
+        }
+      }
     },
 
     _renderLabel : function( label, column ) {

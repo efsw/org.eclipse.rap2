@@ -17,6 +17,10 @@ rwt.widgets.util.GridRowContainerWrapper = function() {
   this._container = [];
   this._container[ 0 ] = new rwt.widgets.base.GridRowContainer();
   this._container[ 1 ] = new rwt.widgets.base.GridRowContainer();
+  // la parte ferma si riconosce dalla classe is-fixed-columns-part: chi vuole marcarne il confine
+  // (una linea fra le colonne ferme e quelle che scorrono) lo fa su questo elemento, che e' alto
+  // quanto la griglia, e non sulle celle, che si fermano al bordo della propria riga
+  this._container[ 0 ].addState( "fixedColumnsPart" );
   this._config = rwt.widgets.base.GridRowContainer.createRenderConfig();
   this._width = 0;
   this._splitOffset = 0;
