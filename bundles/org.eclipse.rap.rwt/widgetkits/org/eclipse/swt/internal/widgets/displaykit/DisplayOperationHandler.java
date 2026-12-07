@@ -10,12 +10,15 @@
  ******************************************************************************/
 package org.eclipse.swt.internal.widgets.displaykit;
 
+import static org.eclipse.rap.rwt.internal.protocol.ClientMessageConst.EVENT_FOCUS_IN;
+import static org.eclipse.rap.rwt.internal.protocol.ClientMessageConst.EVENT_FOCUS_OUT;
 import static org.eclipse.rap.rwt.internal.protocol.ClientMessageConst.EVENT_RESIZE;
 
 import org.eclipse.rap.json.JsonArray;
 import org.eclipse.rap.json.JsonObject;
 import org.eclipse.rap.json.JsonValue;
 import org.eclipse.rap.rwt.internal.lifecycle.WidgetUtil;
+import org.eclipse.rap.rwt.internal.protocol.ProtocolUtil;
 import org.eclipse.rap.rwt.remote.AbstractOperationHandler;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.graphics.Point;
@@ -109,9 +112,31 @@ public class DisplayOperationHandler extends AbstractOperationHandler {
         }
       }
       if( focusControl != null && EventUtil.isAccessible( focusControl ) ) {
-        getDisplayAdapter( display ).setFocusControl( focusControl, false );
+        getDisplayAdapter( display ).setFocusControl( focusControl, mustFireFocusEvents( display, focusControl ) );
       }
     }
+  }
+
+  /*
+   * Il client rimanda il fuoco reale anche quando non ha applicato una richiesta del server (il
+   * fuoco era stato spostato dall'utente). In quel caso nel client il fuoco non si e' mosso, quindi
+   * non arrivano notify FocusIn/FocusOut, e senza eventi i listener resterebbero convinti che il
+   * fuoco sia sul controllo chiesto dal server: gli eventi si generano qui.
+   * Quando invece il fuoco si e' spostato davvero nel client, il client manda anche il notify
+   * FocusIn sul nuovo controllo o FocusOut sul vecchio (solo dove il server ascolta): i set si
+   * leggono prima dei notify, e generare gli eventi qui li renderebbe doppi.
+   */
+  private static boolean mustFireFocusEvents( Display display, Control focusControl ) {
+    Control current = display.getFocusControl();
+    if( current == focusControl ) {
+      return false;
+    }
+    if( ProtocolUtil.wasEventSent( WidgetUtil.getId( focusControl ), EVENT_FOCUS_IN ) ) {
+      return false;
+    }
+    return current == null
+           || current.isDisposed()
+           || !ProtocolUtil.wasEventSent( WidgetUtil.getId( current ), EVENT_FOCUS_OUT );
   }
 
   /*
