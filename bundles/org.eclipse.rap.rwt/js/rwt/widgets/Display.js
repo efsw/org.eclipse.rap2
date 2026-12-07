@@ -22,6 +22,8 @@ rwt.widgets.Display = function( properties ) {
   this._sendResizeDelayed = false;
   this._disableShutdownRequest = false;
   this._initialized = false;
+  this._pendingFocusWidget = null;
+  this._pendingFocusFrom = null;
   if( rwt.widgets.Display._current !== undefined ) {
     throw new Error( "Display can not be created twice" );
   } else {
@@ -34,10 +36,38 @@ rwt.widgets.Display.getCurrent = function() {
 };
 
 
+/*
+ * Il fuoco chiesto dal server su un widget che ancora non si vedeva arriva qui, quando il widget
+ * compare. Non lo si sposta se nel frattempo e' cambiato il quadro: se il server ha chiesto il
+ * fuoco su un altro widget (vince l'ultima richiesta), oppure se l'utente ha messo il fuoco altrove.
+ * In quel caso il fuoco resta dov'e', e il prossimo invio lo riporta al server: la shell ricorda il
+ * widget chiesto (vedi setFocusControl), e il widget che ha davvero il fuoco e' diverso.
+ */
 rwt.widgets.Display._onAppearFocus = function() {
   var widget = this;
-  widget.focus();
+  var display = rwt.widgets.Display.getCurrent();
   widget.removeEventListener( "appear", rwt.widgets.Display._onAppearFocus, widget );
+  if( display._pendingFocusWidget !== widget ) {
+    return;
+  }
+  var focusedBefore = display._pendingFocusFrom;
+  display._pendingFocusWidget = null;
+  display._pendingFocusFrom = null;
+  var focusedNow = rwt.widgets.Display._getFocusedWidget();
+  if( focusedNow !== null && focusedNow !== focusedBefore && focusedNow !== widget ) {
+    return;
+  }
+  widget.focus();
+};
+
+/*
+ * Il widget che ha il fuoco nel client, in qualunque shell: il figlio con il fuoco della radice di
+ * fuoco corrente.
+ */
+rwt.widgets.Display._getFocusedWidget = function() {
+  var root = rwt.event.EventHandler.getFocusRoot();
+  var result = root ? root.getFocusedChild() : null;
+  return result ? result : null;
 };
 
 rwt.widgets.Display.prototype = {
@@ -89,14 +119,46 @@ rwt.widgets.Display.prototype = {
     this._exitConfirmation = message;
   },
 
+  /*
+   * Il server ha messo il fuoco su un widget. Da qui in poi, per il server, il fuoco e' su quel
+   * widget: lo si scrive nella sua shell come ultimo fuoco noto al server, cosi' il prossimo invio
+   * (Shell._onSend) riporta il fuoco vero quando e' un altro, perche' lo spostamento e' fallito,
+   * perche' e' rimandato o perche' l'utente l'ha messo altrove. Senza, la shell ricordava l'ultimo
+   * fuoco riportato dal client, e un fuoco rimasto su quel widget non veniva piu' riportato: il
+   * server credeva il fuoco sul widget chiesto, il client lo aveva sul vecchio.
+   * Vale anche per un widget in una shell non attiva: la shell lo riporta quando torna attiva.
+   */
   setFocusControl : function( widgetId ) {
     var widget = rwt.remote.ObjectRegistry.getObject( widgetId );
+    this._cancelPendingFocus();
+    var root = widget.getFocusRoot();
+    if( root instanceof rwt.widgets.Shell ) {
+      root._focusControl = widget;
+    }
     if( widget.isSeeable() ) {
       setTimeout( function() { // Delay focusing, see bug 497098
-        widget.focus();
+        if( !widget.isDisposed() ) {
+          widget.focus();
+        }
       }, 0 );
     } else {
+      this._pendingFocusWidget = widget;
+      this._pendingFocusFrom = rwt.widgets.Display._getFocusedWidget();
       widget.addEventListener( "appear", rwt.widgets.Display._onAppearFocus, widget );
+    }
+  },
+
+  /*
+   * Una nuova richiesta di fuoco annulla quella rimandata alla comparsa del widget: vince l'ultima.
+   */
+  _cancelPendingFocus : function() {
+    var pending = this._pendingFocusWidget;
+    if( pending ) {
+      if( !pending.isDisposed() ) {
+        pending.removeEventListener( "appear", rwt.widgets.Display._onAppearFocus, pending );
+      }
+      this._pendingFocusWidget = null;
+      this._pendingFocusFrom = null;
     }
   },
 
