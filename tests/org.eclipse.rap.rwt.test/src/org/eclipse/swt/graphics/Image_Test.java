@@ -26,10 +26,14 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 
+import org.eclipse.rap.rwt.RWT;
+import org.eclipse.rap.rwt.internal.service.ContextProvider;
+import org.eclipse.rap.rwt.service.ResourceManager;
 import org.eclipse.rap.rwt.testfixture.internal.Fixture;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.SWTException;
 import org.eclipse.swt.internal.graphics.Graphics;
+import org.eclipse.swt.internal.graphics.InternalImageFactory;
 import org.eclipse.swt.widgets.Display;
 import org.junit.After;
 import org.junit.Before;
@@ -447,6 +451,109 @@ public class Image_Test {
     image1 = createImage( device, Fixture.IMAGE1 );
     image2 = Graphics.getImage( Fixture.IMAGE1 );
     assertNotSame( image1, image2 );
+  }
+
+  /////////////////////////////////////
+  // Release of the generated resource
+
+  @Test
+  public void testDispose_unregistersResource() throws IOException {
+    Image image = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image.internalImage.getResourceName();
+
+    image.dispose();
+
+    assertFalse( RWT.getResourceManager().isRegistered( resourceName ) );
+  }
+
+  @Test
+  public void testDispose_keepsResourceOfAnotherImage() throws IOException {
+    Image image1 = createImage( device, Fixture.IMAGE_100x50 );
+    Image image2 = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image1.internalImage.getResourceName();
+
+    image1.dispose();
+
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+    image2.dispose();
+    assertFalse( RWT.getResourceManager().isRegistered( resourceName ) );
+  }
+
+  @Test
+  public void testDispose_twiceReleasesOnce() throws IOException {
+    Image image1 = createImage( device, Fixture.IMAGE_100x50 );
+    Image image2 = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image1.internalImage.getResourceName();
+
+    image1.dispose();
+    image1.dispose();
+
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+    assertFalse( image2.isDisposed() );
+  }
+
+  @Test
+  public void testDispose_keepsResourceOfCopy() throws IOException {
+    Image image = createImage( device, Fixture.IMAGE_100x50 );
+    Image copiedImage = new Image( device, image, SWT.IMAGE_COPY );
+    String resourceName = image.internalImage.getResourceName();
+
+    image.dispose();
+
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+    copiedImage.dispose();
+    assertFalse( RWT.getResourceManager().isRegistered( resourceName ) );
+  }
+
+  @Test
+  public void testDispose_keepsResourceOfFactoryImage() throws IOException {
+    Image factoryImage = Graphics.getImage( Fixture.IMAGE_100x50 );
+    Image image = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = factoryImage.internalImage.getResourceName();
+
+    image.dispose();
+
+    assertSame( factoryImage.internalImage, image.internalImage );
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+  }
+
+  @Test
+  public void testDispose_newImageAfterReleaseIsRegisteredAgain() throws IOException {
+    Image image1 = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image1.internalImage.getResourceName();
+    image1.dispose();
+
+    Image image2 = createImage( device, Fixture.IMAGE_100x50 );
+
+    assertEquals( resourceName, image2.internalImage.getResourceName() );
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+    assertEquals( 100, image2.getImageData().width );
+  }
+
+  @Test
+  public void testSessionDestroy_releasesImagesNotDisposed() throws IOException {
+    Image image = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image.internalImage.getResourceName();
+    ResourceManager resourceManager = RWT.getResourceManager();
+
+    ContextProvider.getUISession().getHttpSession().invalidate();
+
+    assertFalse( resourceManager.isRegistered( resourceName ) );
+  }
+
+  @Test
+  public void testSessionDestroy_disposeAfterwardsReleasesNothing() throws IOException {
+    Image image = createImage( device, Fixture.IMAGE_100x50 );
+    String resourceName = image.internalImage.getResourceName();
+    ResourceManager resourceManager = RWT.getResourceManager();
+    // a second reference, not tied to the session
+    InternalImageFactory factory = ContextProvider.getApplicationContext().getInternalImageFactory();
+    assertTrue( factory.acquireInternalImage( image.internalImage ) );
+    ContextProvider.getUISession().getHttpSession().invalidate();
+
+    image.dispose();
+
+    assertTrue( resourceManager.isRegistered( resourceName ) );
   }
 
 }

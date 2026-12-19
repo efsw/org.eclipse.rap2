@@ -42,6 +42,13 @@ public class ImageDataFactory {
     return result;
   }
 
+  /**
+   * Drops the cached data of an image whose resource has been unregistered.
+   */
+  void forgetImageData( InternalImage internalImage ) {
+    imageDataCache.removeImageData( internalImage );
+  }
+
   private ImageData createImageData( InternalImage internalImage ) {
     ImageData result = null;
     String imagePath = internalImage.getResourceName();

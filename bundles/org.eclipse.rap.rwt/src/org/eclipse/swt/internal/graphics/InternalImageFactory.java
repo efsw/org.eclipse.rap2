@@ -17,11 +17,17 @@ import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.zip.CRC32;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.function.Supplier;
 
-import org.eclipse.rap.rwt.RWT;
+import org.eclipse.rap.rwt.internal.application.ApplicationContextImpl;
+import org.eclipse.rap.rwt.internal.service.ContextProvider;
 import org.eclipse.rap.rwt.internal.util.SharedInstanceBuffer;
-import org.eclipse.rap.rwt.internal.util.SharedInstanceBuffer.InstanceCreator;
+import org.eclipse.rap.rwt.service.ResourceManager;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.SWTException;
 import org.eclipse.swt.graphics.ImageData;
@@ -29,61 +35,196 @@ import org.eclipse.swt.graphics.ImageLoader;
 import org.eclipse.swt.graphics.RGB;
 
 
+/**
+ * Creates the internal images, and keeps a generated one registered only as long as it is used.
+ * <p>
+ * A generated image - one created from image data, a stream or a file - is a resource named after
+ * its content, shared by all the images with the same content in all the sessions. Each
+ * {@link #findInternalImage(ImageData)} (and the stream and file variants) acquires a reference to
+ * it, that the caller gives back with {@link #releaseInternalImage(InternalImage)}: when the last
+ * reference is given back, the resource is unregistered and its file deleted. The images looked up
+ * by key ({@link #findInternalImage(String, InputStream)}, the factory images that cannot be
+ * disposed) pin the resource instead, until {@link #destroyInternalImage(String)}.
+ * </p>
+ * <p>
+ * Setting the system property {@value #RELEASE_IMAGES_PROPERTY} to <code>false</code> keeps every
+ * generated image registered for the life of the application, as it was before.
+ * </p>
+ */
 public class InternalImageFactory {
 
-  private final SharedInstanceBuffer<String, InternalImage> cache;
+  /**
+   * System property that switches the release of the generated images off, when set to
+   * <code>false</code>. Read once, when the application context starts.
+   */
+  public static final String RELEASE_IMAGES_PROPERTY = "org.eclipse.rap.rwt.releaseImages";
+
+  /** Length of the content hash in the resource name, in bytes: 128 bits */
+  private static final int HASH_LENGTH = 16;
+
+  private final SharedInstanceBuffer<String, InternalImage> keyCache;
+  private final Map<String, Entry> generated;
+  private final Object lock;
+  private final boolean releaseEnabled;
 
   public InternalImageFactory() {
-    cache = new SharedInstanceBuffer<String, InternalImage>();
+    keyCache = new SharedInstanceBuffer<>();
+    generated = new HashMap<>();
+    lock = new Object();
+    releaseEnabled = !"false".equalsIgnoreCase( System.getProperty( RELEASE_IMAGES_PROPERTY ) );
   }
 
-  public InternalImage findInternalImage( final String fileName ) {
-    return cache.get( fileName, new InstanceCreator<String, InternalImage>() {
-      @Override
-      public InternalImage createInstance( String fileName ) {
-        return createInternalImage( fileName );
-      }
-    } );
+  /**
+   * @return <code>false</code> when the generated images are never released
+   *         (see {@link #RELEASE_IMAGES_PROPERTY})
+   */
+  public boolean isReleaseEnabled() {
+    return releaseEnabled;
   }
 
+  /**
+   * Acquires a reference to the image read from the file: give it back with
+   * {@link #releaseInternalImage(InternalImage)}.
+   */
+  public InternalImage findInternalImage( String fileName ) {
+    try( InputStream stream = new FileInputStream( fileName ) ) {
+      return findInternalImage( stream );
+    } catch( IOException ioe ) {
+      throw new SWTException( SWT.ERROR_IO, ioe.getMessage() );
+    }
+  }
+
+  /**
+   * Acquires a reference to the image read from the stream: give it back with
+   * {@link #releaseInternalImage(InternalImage)}.
+   */
   public InternalImage findInternalImage( InputStream stream ) {
-    final BufferedInputStream bufferedStream = new BufferedInputStream( stream );
-    final ImageData imageData = readImageData( bufferedStream );
-    final String path = createGeneratedImagePath( imageData );
-    return cache.get( path, new InstanceCreator<String, InternalImage>() {
-      @Override
-      public InternalImage createInstance( String path ) {
-        return createInternalImage( path, bufferedStream, imageData );
-      }
+    BufferedInputStream bufferedStream = new BufferedInputStream( stream );
+    ImageData imageData = readImageData( bufferedStream );
+    return acquire( imageData, () -> bufferedStream, false );
+  }
+
+  /**
+   * Acquires a reference to the image with the given data: give it back with
+   * {@link #releaseInternalImage(InternalImage)}.
+   */
+  public InternalImage findInternalImage( ImageData imageData ) {
+    return acquire( imageData, () -> createInputStream( imageData ), false );
+  }
+
+  /**
+   * The image registered under the key: the first call reads the stream, the following ones return
+   * the same image without reading it. The image stays registered until
+   * {@link #destroyInternalImage(String)}.
+   */
+  InternalImage findInternalImage( String key, InputStream inputStream ) {
+    return keyCache.get( key, k -> {
+      BufferedInputStream bufferedStream = new BufferedInputStream( inputStream );
+      ImageData imageData = readImageData( bufferedStream );
+      return acquire( imageData, () -> bufferedStream, true );
     } );
   }
 
-  public InternalImage findInternalImage( final ImageData imageData ) {
-    final String path = createGeneratedImagePath( imageData );
-    return cache.get( path, new InstanceCreator<String, InternalImage>() {
-      @Override
-      public InternalImage createInstance( String path ) {
-        InputStream stream = createInputStream( imageData );
-        return createInternalImage( path, stream, imageData );
+  /**
+   * Acquires one more reference to an image already obtained from this factory, as a copy of an
+   * image does.
+   *
+   * @return <code>true</code> if a reference has been acquired, to be given back with
+   *         {@link #releaseInternalImage(InternalImage)}; <code>false</code> if the image is not a
+   *         generated one (an external image), and there is nothing to give back
+   */
+  public boolean acquireInternalImage( InternalImage internalImage ) {
+    synchronized( lock ) {
+      Entry entry = generated.get( internalImage.getResourceName() );
+      if( entry == null || entry.image != internalImage ) {
+        return false;
       }
-    } );
+      entry.references++;
+      return true;
+    }
   }
 
-  InternalImage findInternalImage( String key, final InputStream inputStream ) {
-    return cache.get( key, new InstanceCreator<String, InternalImage>() {
-      @Override
-      public InternalImage createInstance( String key ) {
-        BufferedInputStream bufferedStream = new BufferedInputStream( inputStream );
-        ImageData imageData = readImageData( bufferedStream );
-        String path = createGeneratedImagePath( imageData );
-        return createInternalImage( path, bufferedStream, imageData );
+  /**
+   * Gives back a reference acquired with <code>findInternalImage</code> or
+   * {@link #acquireInternalImage(InternalImage)}. The last reference unregisters the resource,
+   * unless it is pinned by a key.
+   */
+  public void releaseInternalImage( InternalImage internalImage ) {
+    if( !releaseEnabled ) {
+      return;
+    }
+    synchronized( lock ) {
+      String name = internalImage.getResourceName();
+      Entry entry = generated.get( name );
+      if( entry == null || entry.image != internalImage || entry.references == 0 ) {
+        return;
       }
-    } );
+      entry.references--;
+      removeIfUnused( name, entry );
+    }
   }
 
+  /**
+   * Removes the image registered under the key. The resource is unregistered unless another image
+   * still uses it.
+   */
   public void destroyInternalImage( String key ) {
-    InternalImage internalImage = cache.remove( key );
-    RWT.getResourceManager().unregister( internalImage.getResourceName() );
+    InternalImage internalImage = keyCache.remove( key );
+    if( internalImage == null ) {
+      return;
+    }
+    synchronized( lock ) {
+      String name = internalImage.getResourceName();
+      Entry entry = generated.get( name );
+      if( entry == null || entry.image != internalImage || entry.pins == 0 ) {
+        return;
+      }
+      entry.pins--;
+      removeIfUnused( name, entry );
+    }
+  }
+
+  /**
+   * @return the number of generated images currently registered (for tests and statistics)
+   */
+  public int getGeneratedImageCount() {
+    synchronized( lock ) {
+      return generated.size();
+    }
+  }
+
+  private InternalImage acquire( ImageData imageData,
+                                 Supplier<InputStream> streamSupplier,
+                                 boolean pin )
+  {
+    // the hash is computed outside of the lock: it reads all the pixels
+    String path = createGeneratedImagePath( imageData );
+    synchronized( lock ) {
+      Entry entry = generated.get( path );
+      if( entry == null ) {
+        ApplicationContextImpl applicationContext = ContextProvider.getApplicationContext();
+        ResourceManager resourceManager = applicationContext.getResourceManager();
+        resourceManager.register( path, streamSupplier.get() );
+        InternalImage image = new InternalImage( path, imageData.width, imageData.height, false );
+        entry = new Entry( image, resourceManager, applicationContext.getImageDataFactory() );
+        generated.put( path, entry );
+      }
+      if( pin ) {
+        entry.pins++;
+      } else {
+        entry.references++;
+      }
+      return entry.image;
+    }
+  }
+
+  // to be called holding the lock: the next acquire must not find a resource that is being removed
+  private void removeIfUnused( String name, Entry entry ) {
+    if( entry.references == 0 && entry.pins == 0 ) {
+      generated.remove( name );
+      entry.imageDataFactory.forgetImageData( entry.image );
+      entry.resourceManager.unregister( name );
+    }
   }
 
   static ImageData readImageData( InputStream stream ) throws SWTException {
@@ -116,36 +257,6 @@ public class InternalImageFactory {
     return new ByteArrayInputStream( bytes );
   }
 
-  private static InternalImage createInternalImage( String fileName ) {
-    InternalImage result;
-    try {
-      FileInputStream stream = new FileInputStream( fileName );
-      try {
-        result = createInternalImage( stream );
-      } finally {
-        stream.close();
-      }
-    } catch( IOException ioe ) {
-      throw new SWTException( SWT.ERROR_IO, ioe.getMessage() );
-    }
-    return result;
-  }
-
-  private static InternalImage createInternalImage( InputStream stream ) {
-    InputStream bufferedStream = new BufferedInputStream( stream );
-    ImageData imageData = readImageData( bufferedStream );
-    String path = createGeneratedImagePath( imageData );
-    return createInternalImage( path, bufferedStream, imageData );
-  }
-
-  private static InternalImage createInternalImage( String path,
-                                                    InputStream stream,
-                                                    ImageData imageData )
-  {
-    RWT.getResourceManager().register( path, stream );
-    return new InternalImage( path, imageData.width, imageData.height, false );
-  }
-
   private static int getOutputFormat( ImageData imageData ) {
     int result = imageData.type;
     if( imageData.type == SWT.IMAGE_UNDEFINED ) {
@@ -154,7 +265,7 @@ public class InternalImageFactory {
     return result;
   }
 
-  private static String createGeneratedImagePath( ImageData data ) {
+  static String createGeneratedImagePath( ImageData data ) {
     int outputFormat = getOutputFormat( data );
     String extension;
     switch( outputFormat ) {
@@ -184,57 +295,103 @@ public class InternalImageFactory {
   }
 
   /*
-   * [cm] Compute a CRC32 value using all of the parts of the ImageData. For
-   * parts that may be null, a unique salt is added to avoid collisions in rare
-   * cases. There is a possibility that, for instance, the alphaData is set in
-   * one image but not the maskData. Then in a second image, the maskData is set
-   * to the same thing as the previous image, but no alphaData is set. In this
-   * case there would be a collision if no other information is added.
+   * The name of a generated image is a hash of its content: two images with the same name are the
+   * same image, and the second one is shown with the file of the first. A 32 bit checksum (the CRC32
+   * used before) gives a collision in about one case out of a hundred with ten thousand different
+   * images, so the hash is a SHA-256, cut to 128 bits and written in lower case hexadecimal (the
+   * file system may ignore the case).
+   *
+   * All of the parts of the ImageData go into the hash, the numbers with all of their bytes. For
+   * parts that may be null, a unique salt is added to avoid collisions in rare cases: the alphaData
+   * of one image and the same bytes as maskData of another must not give the same hash.
    */
-  private static String getHash( ImageData imageData ) {
-    CRC32 crc32 = new CRC32();
+  static String getHash( ImageData imageData ) {
+    MessageDigest digest = createDigest();
     if( imageData.data != null ) {
-      crc32.update( 1 );
-      crc32.update( imageData.data );
+      updateInt( digest, 1 );
+      updateBytes( digest, imageData.data );
     }
     if( imageData.alphaData != null ) {
-      crc32.update( 2 );
-      crc32.update( imageData.alphaData );
+      updateInt( digest, 2 );
+      updateBytes( digest, imageData.alphaData );
     }
     if( imageData.maskData != null ) {
-      crc32.update( 3 );
-      crc32.update( imageData.maskData );
+      updateInt( digest, 3 );
+      updateBytes( digest, imageData.maskData );
     }
     if( imageData.palette != null ) {
-      crc32.update( 4 );
+      updateInt( digest, 4 );
       if( imageData.palette.isDirect ) {
-        crc32.update( 5 );
-        crc32.update( imageData.palette.redMask );
-        crc32.update( imageData.palette.greenMask );
-        crc32.update( imageData.palette.blueMask );
+        updateInt( digest, 5 );
+        updateInt( digest, imageData.palette.redMask );
+        updateInt( digest, imageData.palette.greenMask );
+        updateInt( digest, imageData.palette.blueMask );
       } else {
-        crc32.update( 6 );
+        updateInt( digest, 6 );
         RGB[] rgb = imageData.palette.getRGBs();
+        updateInt( digest, rgb.length );
         for( int i = 0; i < rgb.length; i++ ) {
-          crc32.update( rgb[ i ].red );
-          crc32.update( rgb[ i ].green );
-          crc32.update( rgb[ i ].blue );
+          updateInt( digest, rgb[ i ].red );
+          updateInt( digest, rgb[ i ].green );
+          updateInt( digest, rgb[ i ].blue );
         }
       }
     }
-    crc32.update( imageData.alpha );
-    crc32.update( imageData.transparentPixel );
-    crc32.update( imageData.type );
-    crc32.update( imageData.bytesPerLine );
-    crc32.update( imageData.scanlinePad );
-    crc32.update( imageData.maskPad );
-    crc32.update( imageData.x );
-    crc32.update( imageData.y );
-    crc32.update( imageData.width );
-    crc32.update( imageData.height );
-    crc32.update( imageData.depth );
-    crc32.update( imageData.delayTime );
-    crc32.update( imageData.disposalMethod );
-    return Long.toHexString( crc32.getValue() );
+    updateInt( digest, imageData.alpha );
+    updateInt( digest, imageData.transparentPixel );
+    updateInt( digest, imageData.type );
+    updateInt( digest, imageData.bytesPerLine );
+    updateInt( digest, imageData.scanlinePad );
+    updateInt( digest, imageData.maskPad );
+    updateInt( digest, imageData.x );
+    updateInt( digest, imageData.y );
+    updateInt( digest, imageData.width );
+    updateInt( digest, imageData.height );
+    updateInt( digest, imageData.depth );
+    updateInt( digest, imageData.delayTime );
+    updateInt( digest, imageData.disposalMethod );
+    byte[] hash = digest.digest();
+    return HexFormat.of().formatHex( hash, 0, HASH_LENGTH );
+  }
+
+  private static MessageDigest createDigest() {
+    try {
+      return MessageDigest.getInstance( "SHA-256" );
+    } catch( NoSuchAlgorithmException shouldNotHappen ) {
+      // every Java platform must support SHA-256
+      throw new IllegalStateException( shouldNotHappen );
+    }
+  }
+
+  private static void updateBytes( MessageDigest digest, byte[] bytes ) {
+    // the length separates the parts: the end of one cannot be read as the start of the next
+    updateInt( digest, bytes.length );
+    digest.update( bytes );
+  }
+
+  private static void updateInt( MessageDigest digest, int value ) {
+    digest.update( ( byte )( value >>> 24 ) );
+    digest.update( ( byte )( value >>> 16 ) );
+    digest.update( ( byte )( value >>> 8 ) );
+    digest.update( ( byte )value );
+  }
+
+  private static final class Entry {
+    final InternalImage image;
+    final ResourceManager resourceManager;
+    final ImageDataFactory imageDataFactory;
+    // the images that hold the resource
+    int references;
+    // the keys that pin the resource
+    int pins;
+
+    Entry( InternalImage image,
+           ResourceManager resourceManager,
+           ImageDataFactory imageDataFactory )
+    {
+      this.image = image;
+      this.resourceManager = resourceManager;
+      this.imageDataFactory = imageDataFactory;
+    }
   }
 }

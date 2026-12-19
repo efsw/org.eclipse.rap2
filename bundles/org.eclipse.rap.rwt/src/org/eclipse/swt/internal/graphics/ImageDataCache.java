@@ -43,6 +43,13 @@ final class ImageDataCache {
     return cached != null ? ( ImageData )cached.clone() : null;
   }
 
+  void removeImageData( InternalImage internalImage ) {
+    ParamCheck.notNull( internalImage, "internalImage" );
+    synchronized( cacheLock ) {
+      cache.remove( internalImage );
+    }
+  }
+
   void putImageData( InternalImage internalImage, ImageData imageData ) {
     ParamCheck.notNull( internalImage, "internalImage" );
     ParamCheck.notNull( imageData, "imageData" );

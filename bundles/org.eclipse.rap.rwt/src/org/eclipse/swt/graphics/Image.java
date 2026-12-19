@@ -20,9 +20,11 @@ import java.io.ObjectOutputStream;
 
 import org.eclipse.rap.rwt.internal.application.ApplicationContextImpl;
 import org.eclipse.rap.rwt.internal.service.ContextProvider;
+import org.eclipse.rap.rwt.service.UISession;
 import org.eclipse.swt.SWT;
 import org.eclipse.swt.SWTError;
 import org.eclipse.swt.SWTException;
+import org.eclipse.swt.internal.graphics.ImageReference;
 import org.eclipse.swt.internal.graphics.InternalImage;
 import org.eclipse.swt.internal.graphics.InternalImageFactory;
 import org.eclipse.swt.internal.widgets.IDisplayAdapter;
@@ -54,6 +56,12 @@ public class Image extends Resource implements Drawable {
    * @noreference This field is not intended to be referenced by clients.
    */
   public final InternalImage internalImage;
+
+  /*
+   * The reference this image holds on its generated resource, given back by dispose. Null for the
+   * images that hold none: factory and external images, or when the release is switched off.
+   */
+  private transient ImageReference reference;
 
   /* This constructor is called by ImageFactory#createImageInstance() */
   private Image( Device device, InternalImage internalImage ) {
@@ -116,6 +124,7 @@ public class Image extends Resource implements Drawable {
       SWT.error( SWT.ERROR_NULL_ARGUMENT );
     }
     internalImage = findInternalImage( stream );
+    reference = createReference( internalImage );
   }
 
   /**
@@ -152,6 +161,7 @@ public class Image extends Resource implements Drawable {
       SWT.error( SWT.ERROR_NULL_ARGUMENT );
     }
     internalImage = findInternalImage( fileName );
+    reference = createReference( internalImage );
   }
 
   /**
@@ -339,6 +349,13 @@ public class Image extends Resource implements Drawable {
         SWT.error( SWT.ERROR_INVALID_ARGUMENT );
       break;
     }
+    if( flag == SWT.IMAGE_COPY ) {
+      // the copy shares the resource of the source, and holds a reference of its own on it
+      boolean acquired = getInternalImageFactory().acquireInternalImage( internalImage );
+      reference = acquired ? createReference( internalImage ) : null;
+    } else {
+      reference = createReference( internalImage );
+    }
   }
 
   /**
@@ -364,6 +381,7 @@ public class Image extends Resource implements Drawable {
       SWT.error( SWT.ERROR_NULL_ARGUMENT );
     }
     internalImage = findInternalImage( imageData );
+    reference = createReference( internalImage );
   }
 
   /**
@@ -406,6 +424,7 @@ public class Image extends Resource implements Drawable {
     PaletteData palette = new PaletteData( new RGB[] { white.getRGB() } );
     ImageData imageData = new ImageData( width, height, 8, palette );
     internalImage = findInternalImage( imageData );
+    reference = createReference( internalImage );
   }
 
   /**
@@ -529,6 +548,34 @@ public class Image extends Resource implements Drawable {
       SWT.error( SWT.ERROR_GRAPHIC_DISPOSED );
     }
     // do nothing
+    return null;
+  }
+
+  /*
+   * Gives back the reference on the generated resource: when no other image uses it, the resource
+   * is unregistered. Called once, by dispose.
+   */
+  @Override
+  void destroy() {
+    ImageReference ref = reference;
+    if( ref != null ) {
+      ref.release();
+    }
+  }
+
+  private ImageReference createReference( InternalImage internalImage ) {
+    InternalImageFactory factory = getInternalImageFactory();
+    if( !factory.isReleaseEnabled() ) {
+      return null;
+    }
+    return ImageReference.create( factory, internalImage, getUISession() );
+  }
+
+  private UISession getUISession() {
+    if( device instanceof Display ) {
+      IDisplayAdapter adapter = ( ( Display )device ).getAdapter( IDisplayAdapter.class );
+      return adapter.getUISession();
+    }
     return null;
   }
 

@@ -243,6 +243,107 @@ public class InternalImageFactory_Test {
     assertNotSame( internalImage1, internalImage2 );
   }
 
+  @Test
+  public void testResourceName_is128BitHash() throws IOException {
+    InputStream stream = CLASS_LOADER.getResourceAsStream( IMAGE_OK );
+    InternalImage internalImage = internalImageFactory.findInternalImage( stream );
+    stream.close();
+
+    assertTrue( internalImage.getResourceName().matches( "generated/[0-9a-f]{32}\\.png" ) );
+  }
+
+  @Test
+  public void testHash_usesAllBytesOfSize() {
+    // the CRC32 used before took only the lowest byte of the numbers: 1 and 257 gave the same hash
+    PaletteData palette = new PaletteData( new RGB[] { new RGB( 0, 0, 0 ) } );
+    ImageData imageData1 = new ImageData( 8, 8, 8, palette );
+    ImageData imageData2 = new ImageData( 8, 8, 8, palette );
+    imageData1.x = 1;
+    imageData2.x = 257;
+
+    assertFalse( InternalImageFactory.getHash( imageData1 ).equals( InternalImageFactory.getHash( imageData2 ) ) );
+  }
+
+  @Test
+  public void testReleaseInternalImage_lastReferenceUnregisters() {
+    ImageData imageData = new ImageData( 8, 8, 8, new PaletteData( new RGB[] { new RGB( 1, 2, 3 ) } ) );
+    InternalImage internalImage1 = internalImageFactory.findInternalImage( imageData );
+    InternalImage internalImage2 = internalImageFactory.findInternalImage( imageData );
+    String resourceName = internalImage1.getResourceName();
+
+    internalImageFactory.releaseInternalImage( internalImage1 );
+    assertTrue( RWT.getResourceManager().isRegistered( resourceName ) );
+    internalImageFactory.releaseInternalImage( internalImage2 );
+
+    assertFalse( RWT.getResourceManager().isRegistered( resourceName ) );
+    assertEquals( 0, internalImageFactory.getGeneratedImageCount() );
+  }
+
+  @Test
+  public void testReleaseInternalImage_moreReleasesThanReferences() {
+    ImageData imageData = new ImageData( 8, 8, 8, new PaletteData( new RGB[] { new RGB( 1, 2, 3 ) } ) );
+    InternalImage internalImage = internalImageFactory.findInternalImage( imageData );
+
+    internalImageFactory.releaseInternalImage( internalImage );
+    internalImageFactory.releaseInternalImage( internalImage );
+    InternalImage again = internalImageFactory.findInternalImage( imageData );
+
+    assertTrue( RWT.getResourceManager().isRegistered( again.getResourceName() ) );
+  }
+
+  @Test
+  public void testReleaseInternalImage_keepsResourcePinnedByKey() throws IOException {
+    InputStream stream1 = CLASS_LOADER.getResourceAsStream( Fixture.IMAGE_100x50 );
+    InternalImage pinned = internalImageFactory.findInternalImage( "image.png", stream1 );
+    stream1.close();
+    InputStream stream2 = CLASS_LOADER.getResourceAsStream( Fixture.IMAGE_100x50 );
+    InternalImage referenced = internalImageFactory.findInternalImage( stream2 );
+    stream2.close();
+
+    internalImageFactory.releaseInternalImage( referenced );
+
+    assertSame( pinned, referenced );
+    assertTrue( RWT.getResourceManager().isRegistered( pinned.getResourceName() ) );
+  }
+
+  @Test
+  public void testDestroyInternalImage_keepsResourceStillReferenced() throws IOException {
+    InputStream stream1 = CLASS_LOADER.getResourceAsStream( Fixture.IMAGE_100x50 );
+    InternalImage pinned = internalImageFactory.findInternalImage( "image.png", stream1 );
+    stream1.close();
+    InputStream stream2 = CLASS_LOADER.getResourceAsStream( Fixture.IMAGE_100x50 );
+    internalImageFactory.findInternalImage( stream2 );
+    stream2.close();
+
+    internalImageFactory.destroyInternalImage( "image.png" );
+
+    assertTrue( RWT.getResourceManager().isRegistered( pinned.getResourceName() ) );
+  }
+
+  @Test
+  public void testAcquireInternalImage_externalImageHoldsNothing() {
+    InternalImage external = new InternalImage( "http://host/image.png", 10, 10, true );
+
+    assertFalse( internalImageFactory.acquireInternalImage( external ) );
+  }
+
+  @Test
+  public void testReleaseSwitchedOff() {
+    System.setProperty( InternalImageFactory.RELEASE_IMAGES_PROPERTY, "false" );
+    try {
+      InternalImageFactory factory = new InternalImageFactory();
+      ImageData imageData = new ImageData( 8, 8, 8, new PaletteData( new RGB[] { new RGB( 4, 5, 6 ) } ) );
+      InternalImage internalImage = factory.findInternalImage( imageData );
+
+      factory.releaseInternalImage( internalImage );
+
+      assertFalse( factory.isReleaseEnabled() );
+      assertTrue( RWT.getResourceManager().isRegistered( internalImage.getResourceName() ) );
+    } finally {
+      System.clearProperty( InternalImageFactory.RELEASE_IMAGES_PROPERTY );
+    }
+  }
+
   private ImageData createImageDataWithoutType() {
     PaletteData paletteData = new PaletteData( new RGB[]{
       new RGB( 255, 0, 0 ), new RGB( 0, 255, 0 )
